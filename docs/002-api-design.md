@@ -366,6 +366,74 @@ task.depends_on(t1).mutually_exclusive_with(t2).uses(cpu, 1.0)
 - Allows users to define custom units
 - Keeps the library simple and focused
 
+### How Floats Map to Internal Integer Solver?
+
+**Problem:** OR-Tools CP-SAT solver (our underlying optimization engine) requires all values to be integers. However, forcing users to work with integers would make the API less intuitive (e.g., expressing 0.5 CPU cores as 50 units).
+
+**Solution:** Accept floats in the API and scale them to integers internally before passing to OR-Tools.
+
+**How scaling works:**
+```python
+# User provides floats
+cpu = Resource(id='cpu', limit=2.0)
+task.uses(cpu, 0.5)  # 0.5 CPU cores
+
+# Internally, library scales to integers
+SCALING_FACTOR = 100
+cpu_scaled = 2.0 * 100 = 200  # internal value
+demand_scaled = 0.5 * 100 = 50  # internal value
+```
+
+**Key points:**
+- All float values are multiplied by a scaling factor (default: 100) to convert to integers
+- Scaling happens transparently during `solve()` - users never see the integers
+- Results are converted back to floats before being returned to users
+- This gives users natural float API while satisfying OR-Tools' integer requirement
+
+**Performance vs. precision trade-off:**
+
+The scaling factor balances two competing goals:
+
+| Scaling Factor | User Precision | Example Usage | Solver Performance |
+|----------------|-----------------|----------------|-------------------|
+| 10 | 0.1 units | 2.3 GB, 0.7 cores | Best |
+| 100 | 0.01 units | 2.34 GB, 0.75 cores | Good |
+| 1000 | 0.001 units | 2.345 GB, 0.750 cores | Slower |
+
+**Recommendations:**
+- Default scaling factor of 100 provides good balance for most use cases
+- Higher precision (larger scaling factor) can make solving 2-10x slower
+- For typical scheduling (seconds/minutes, CPU cores, GB RAM), factor 100 is sufficient
+
+**Integer overflow considerations:**
+- OR-Tools uses 64-bit integers: range ±9.2 × 10^18
+- With scaling factor 100, you can represent durations up to ~10^17 units
+- In practice: months of scheduling with millisecond precision, or years with second precision
+- The library validates at solve time and raises `ValueError` if scaling would overflow
+
+**Example showing internal transformation:**
+```python
+# User code
+g = Graph()
+cpu = Resource(id='cpu', limit=4.0)
+t1 = Task(g, id='task-1', duration=5.5)
+t1.uses(cpu, 1.25)
+execution_graph = g.solve()
+
+# What happens inside solve():
+# 1. Scale all values to integers
+cpu_limit_int = 400      # 4.0 * 100
+duration_int = 550         # 5.5 * 100
+demand_int = 125          # 1.25 * 100
+
+# 2. Build OR-Tools model with integers
+model.AddCumulative(intervals=[t1_interval], demands=[125], capacity=400)
+
+# 3. Solve using CP-SAT integer solver
+# 4. Convert solution back to floats
+# User sees original float values in ExecutionGraph
+```
+
 ---
 
 ## Future Considerations

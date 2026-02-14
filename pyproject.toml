@@ -7,7 +7,9 @@ authors = [
     { name = "Felix Scherz", email = "felixwscherz@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "ortools>=9.0.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.9.26,<0.10.0"]

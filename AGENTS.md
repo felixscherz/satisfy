@@ -170,6 +170,69 @@ def test_scheduler_basic_execution():
     assert result[0].status == "completed"
 ```
 
+### Creating New Examples
+
+All examples should be placed in `docs/examples/` directory.
+
+**Location:**
+- Example files: `docs/examples/*.md`
+- Test runner: `tests/test_examples.py`
+
+**Format:**
+- Use markdown with sequential Python code blocks
+- All code blocks are tested automatically using `mktestdocs`
+- Follow the example structure template from `docs/examples/README.md`
+
+**Testing:**
+- Examples are tested using `mktestdocs` with `memory=True` mode
+- Run tests before committing: `uv run pytest tests/test_examples.py -v`
+- Test specific example: `uv run pytest tests/test_examples.py::test_examples_sequential[docs/examples/your-example.md] -v`
+
+**Guidelines:**
+- Use `memory=True` for sequential code blocks that share state (default in test setup)
+- Include assertions to verify correctness
+- Add comments explaining expected output
+- Follow project code style from this document
+- Make examples realistic and educational
+- Demonstrate specific satisfy features (dependencies, mutexes, resources)
+- Include "Key Takeaways" section
+
+**Example Template:**
+```markdown
+# [Use Case Title]
+
+## Overview
+[Brief description of the use case]
+
+## Problem Description
+[Detailed explanation of the scheduling problem]
+
+## Solution
+
+### Step 1: Define Resources
+```python
+# Resource definitions
+```
+
+### Step 2: Create Tasks
+```python
+# Task definitions
+```
+
+### Step 3: Add Constraints
+```python
+# Dependencies, mutexes, resource usage
+```
+
+### Step 4: Solve and Verify
+```python
+# Solve and verify results
+```
+
+## Key Takeaways
+[What users should learn]
+```
+
 ## Project Structure
 
 ```

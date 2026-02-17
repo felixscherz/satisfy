@@ -1,18 +1,27 @@
+import json
+
 from satisfy.resource import Resource
 from satisfy.task import Task
 from satisfy.task_info import TaskInfo
 
 
 class ExecutionGraph:
-    def __init__(self, tasks: dict[str, Task], resources: dict[str, Resource]):
+    def __init__(
+        self,
+        tasks: dict[str, Task],
+        resources: dict[str, Resource],
+        mutex_groups: dict[int, list[str]] | None = None,
+    ):
         """Initialize an execution graph from solved schedule.
 
         Args:
             tasks: Reference to original tasks
             resources: Resources available
+            mutex_groups: Mutex constraint groups mapping group_id to list of task_ids
         """
         self.tasks = tasks
         self.resources = resources
+        self.mutex_groups = mutex_groups or {}
         self.completed_tasks: set[str] = set()
         self.resource_usage_by_task: dict[str, dict[str, float]] = {
             task_id: task.resource_usage for task_id, task in tasks.items()
@@ -117,3 +126,116 @@ class ExecutionGraph:
                 return False
 
         return True
+
+    def to_dict(self) -> dict:
+        """Convert execution graph to a serializable dictionary.
+
+        Returns:
+            Dictionary containing all plan data without execution state.
+            Format:
+            {
+                "version": "1.0",
+                "resources": {"resource_id": {"limit": float}},
+                "tasks": {
+                    "task_id": {
+                        "duration": float,
+                        "dependencies": ["dep_id1", ...],
+                        "resource_usage": {"resource_id": float}
+                    }
+                },
+                "mutex_groups": [["task1", "task2"], ...]
+            }
+        """
+        return {
+            "version": "1.0",
+            "resources": {
+                resource_id: {"limit": resource.limit}
+                for resource_id, resource in self.resources.items()
+            },
+            "tasks": {
+                task_id: {
+                    "duration": task.duration,
+                    "dependencies": task.dependencies.copy(),
+                    "resource_usage": task.resource_usage.copy(),
+                }
+                for task_id, task in self.tasks.items()
+            },
+            "mutex_groups": list(self.mutex_groups.values()),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ExecutionGraph":
+        """Create an ExecutionGraph from a serialized dictionary.
+
+        Args:
+            data: Serialized dictionary from to_dict()
+
+        Returns:
+            New ExecutionGraph instance
+
+        Raises:
+            ValueError: If data format is invalid or version is unsupported
+        """
+        if "version" not in data:
+            raise ValueError("Missing version in serialized data")
+
+        if data["version"] != "1.0":
+            raise ValueError(f"Unsupported version: {data['version']}")
+
+        if "resources" not in data or "tasks" not in data:
+            raise ValueError("Missing resources or tasks in serialized data")
+
+        resources = {
+            resource_id: Resource(id=resource_id, limit=resource_data["limit"])
+            for resource_id, resource_data in data["resources"].items()
+        }
+
+        tasks: dict[str, Task] = {}
+        mutex_groups: dict[int, list[str]] = {}
+        task_to_mutex_groups: dict[str, list[int]] = {}
+
+        for mutex_idx, mutex_group in enumerate(data.get("mutex_groups", [])):
+            mutex_groups[mutex_idx] = mutex_group
+            for task_id in mutex_group:
+                if task_id not in task_to_mutex_groups:
+                    task_to_mutex_groups[task_id] = []
+                task_to_mutex_groups[task_id].append(mutex_idx)
+
+        for task_id, task_data in data["tasks"].items():
+            task = Task.__new__(Task)
+            task.id = task_id
+            task.duration = task_data["duration"]
+            task.dependencies = task_data["dependencies"].copy()
+            task.resource_usage = task_data["resource_usage"].copy()
+            task.mutex_groups = task_to_mutex_groups.get(task_id, []).copy()
+            tasks[task_id] = task
+
+        return cls(tasks=tasks, resources=resources, mutex_groups=mutex_groups)
+
+    def to_json(self) -> str:
+        """Convert execution graph to JSON string.
+
+        Returns:
+            JSON string representation of the execution plan
+        """
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_json(cls, json_str: str) -> "ExecutionGraph":
+        """Create an ExecutionGraph from a JSON string.
+
+        Args:
+            json_str: JSON string from to_json()
+
+        Returns:
+            New ExecutionGraph instance
+
+        Raises:
+            ValueError: If JSON is invalid or data format is incorrect
+        """
+        try:
+            data = json.loads(json_str)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON: {e}") from e
+
+        return cls.from_dict(data)

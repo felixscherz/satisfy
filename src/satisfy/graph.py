@@ -158,7 +158,9 @@ class Graph:
             raise SchedulerError(f"Cannot schedule tasks: {solver.StatusName(status)}")
 
         # Step 11: Build and return ExecutionGraph
-        return ExecutionGraph(tasks=self.tasks, resources=self.resources)
+        return ExecutionGraph(
+            tasks=self.tasks, resources=self.resources, mutex_groups=self.mutex_groups
+        )
 
     def _validate_resource_limits(self) -> None:
         """Validate that no task requests more than resource limit.

@@ -1,10 +1,14 @@
-# Resource Constraints as Dependencies Implementation Plan
+# Resource Constraints as Additional Dependencies Implementation Plan
 
 **Status: 🚧 In Progress**
 
 ## Overview
 
-This document outlines implementation plan for encoding resource constraints as implicit dependencies using a duration transform. This enables `ExecutionGraph.get_ready_tasks()` to return only tasks that can safely run together without runtime resource tracking, while maintaining flexibility for duration estimates.
+This document outlines implementation plan for creating additional dependencies that encode resource constraints. These dependencies are added to the execution graph to guarantee that tasks returned by `ExecutionGraph.get_ready_tasks()` can safely run together without requiring runtime resource tracking or state management.
+
+**Goal:** Enable **stateless execution** by adding dependencies that ensure resource constraints are satisfied at runtime without needing to track actual resource usage.
+
+**Key Idea:** Instead of tracking which resources are in use during execution, we analyze OR-Tools' resource-constrained solution and create additional dependencies that encode the solver's ordering decisions. These dependencies ensure tasks only become "ready" when their resource constraints can be satisfied.
 
 ## Problem Statement
 
@@ -33,6 +37,8 @@ model.AddCumulative(
 **Result:**
 - `get_ready_tasks()` may return tasks that exceed resources together
 - No way to distinguish explicit vs. implicit (resource-based) ordering
+- **Runtime execution must track actual resource usage** to prevent conflicts
+- **Execution requires maintaining state** about which resources are in use
 
 ### Current Execution Gap
 
@@ -50,21 +56,35 @@ task_a + task_b: 3.0 > 2.0 ❌
 
 # Current get_ready_tasks() returns BOTH
 ready = get_ready_tasks()  # ["task-a", "task-b"]
-# Execution engine must be careful not to run them together!
+
+# PROBLEM: Execution engine must track actual resource usage!
+# - Must check which resources are in use
+# - Must maintain state about running tasks
+# - Must decide which task to defer based on current usage
+# - Cannot simply run all "ready" tasks together
 ```
 
-## Solution: Duration Transform for Unique End Times
+## Solution: Creating Additional Dependencies via Duration Transform
 
 ### Core Insight
 
-**If every task's end time is unique, then:**
-- Any task starting at another task's end time is either:
-  1. Explicit dependency (known from `task.dependencies`), OR
-  2. Implicit resource dependency (can be inferred)
+**We will create additional dependencies that encode resource constraints:**
+
+1. **OR-Tools determines optimal ordering** based on resources
+2. **Unique end times** allow us to detect OR-Tools' ordering decisions
+3. **We add new dependencies** to the execution graph reflecting resource-based ordering
+4. **Runtime execution becomes stateless** - just check dependencies, no resource tracking needed
+
+**How Additional Dependencies Work:**
+
+If every task's end time is unique, then any task starting at another task's end time must have a dependency:
+1. **Explicit dependency** (known from `task.dependencies`), OR
+2. **Additional resource dependency** (we create and add to graph)
 
 **Transform Requirement:**
 - No duration should be representable as a sum of other durations
 - This ensures unique subset sums = unique end times
+- Unique end times allow us to detect OR-Tools' ordering decisions
 
 ### Mathematical Foundation
 
@@ -253,18 +273,20 @@ for task in self.tasks.values():
 
 ---
 
-### Phase 2: Extract Implicit Dependencies
+### Phase 2: Extract and Create Additional Dependencies
 
 **File:** `src/satisfy/graph.py`
 
 **2.1 Add Method to Analyze Solved Schedule**
 
 ```python
-def _extract_implicit_dependencies(self, solver, intervals, task_ends) -> dict[str, list[str]]:
-    """Extract implicit resource dependencies from solved schedule.
+def _extract_resource_based_dependencies(self, solver, intervals, task_ends) -> dict[str, list[str]]:
+    """Extract and create additional dependencies from solved schedule.
 
     Analyzes OR-Tools solution to find tasks that are ordered
     due to resource constraints (not explicit dependencies).
+    These additional dependencies are added to the execution graph
+    to guarantee resource satisfaction without runtime tracking.
 
     Args:
         solver: OR-Tools CpSolver instance
@@ -272,7 +294,7 @@ def _extract_implicit_dependencies(self, solver, intervals, task_ends) -> dict[s
         task_ends: Dictionary of task_id to end variable
 
     Returns:
-        Dictionary mapping task_id to list of implicit dependencies
+        Dictionary mapping task_id to list of additional resource-based dependencies
     """
     implicit_deps: dict[str, list[str]] = {}
 
@@ -312,22 +334,22 @@ def _extract_implicit_dependencies(self, solver, intervals, task_ends) -> dict[s
     return implicit_deps
 ```
 
-**2.2 Update solve() to Extract and Store**
+**2.2 Update solve() to Extract and Store Additional Dependencies**
 
 ```python
 # In solve() method, after Step 10 (validate status):
 
-# Step 11: Extract implicit dependencies
-implicit_dependencies = self._extract_implicit_dependencies(
+# Step 11: Extract and create additional resource-based dependencies
+additional_dependencies = self._extract_resource_based_dependencies(
     solver, intervals, task_ends
 )
 
-# Step 12: Build and return ExecutionGraph
+# Step 12: Build and return ExecutionGraph with additional dependencies
 return ExecutionGraph(
     tasks=self.tasks,
     resources=self.resources,
     mutex_groups=self.mutex_groups,
-    implicit_dependencies=implicit_dependencies
+    additional_dependencies=additional_dependencies
 )
 ```
 
@@ -337,7 +359,7 @@ return ExecutionGraph(
 
 **File:** `src/satisfy/execution_graph.py`
 
-**3.1 Add Implicit Dependencies Storage**
+**3.1 Add Additional Dependencies Storage**
 
 ```python
 def __init__(
@@ -345,7 +367,7 @@ def __init__(
     tasks: dict[str, Task],
     resources: dict[str, Resource],
     mutex_groups: dict[int, list[str]] | None = None,
-    implicit_dependencies: dict[str, list[str]] | None = None,
+    additional_dependencies: dict[str, list[str]] | None = None,
 ):
     """Initialize an execution graph from solved schedule.
 
@@ -353,28 +375,38 @@ def __init__(
         tasks: Reference to original tasks
         resources: Resources available
         mutex_groups: Mutex constraint groups
-        implicit_dependencies: Resource-based ordering from solver
+        additional_dependencies: Resource-based ordering from solver that ensures
+            resource constraints are satisfied without runtime tracking
     """
     self.tasks = tasks
     self.resources = resources
     self.mutex_groups = mutex_groups or {}
-    self.implicit_dependencies = implicit_dependencies or {}
+    self.additional_dependencies = additional_dependencies or {}
     self.completed_tasks: set[str] = set()
     self.resource_usage_by_task: dict[str, dict[str, float]] = {
         task_id: task.resource_usage for task_id, task in tasks.items()
     }
 ```
 
-**3.2 Update get_ready_tasks() to Check Implicit Dependencies**
+**3.2 Update get_ready_tasks() to Check Additional Dependencies**
 
 ```python
 def get_ready_tasks(self) -> list[str]:
     """Get tasks that can start now.
 
+    Returns tasks that can safely execute together without violating resource
+    constraints. This is achieved by checking both explicit dependencies and
+    additional resource-based dependencies.
+
     Returns:
         List of task IDs that:
         1. Have all explicit dependencies satisfied (completed)
-        2. Have all implicit resource dependencies satisfied
+        2. Have all additional resource dependencies satisfied
+        3. Can run together without exceeding resource limits
+
+    Note:
+        No runtime resource tracking is needed - the additional dependencies
+        guarantee resource satisfaction when followed.
     """
     ready = []
 
@@ -389,17 +421,16 @@ def get_ready_tasks(self) -> list[str]:
         if not deps_met:
             continue
 
-        # Check implicit resource dependencies
-        implicit_deps_met = all(
+        # Check additional resource dependencies
+        additional_deps_met = all(
             dep_id in self.completed_tasks
-            for dep_id in self.implicit_dependencies.get(task_id, [])
+            for dep_id in self.additional_dependencies.get(task_id, [])
         )
-        if not implicit_deps_met:
+        if not additional_deps_met:
             continue
 
-        # Check resource availability (individual task vs limit)
-        if self._has_sufficient_resources(task):
-            ready.append(task_id)
+        # All ready tasks can safely run together - no tracking needed
+        ready.append(task_id)
 
     return ready
 ```
@@ -410,7 +441,7 @@ def get_ready_tasks(self) -> list[str]:
 
 **File:** `src/satisfy/execution_graph.py`
 
-**4.1 Update to_dict() to Include Implicit Dependencies**
+**4.1 Update to_dict() to Include Additional Dependencies**
 
 ```python
 def to_dict(self) -> dict:
@@ -430,11 +461,11 @@ def to_dict(self) -> dict:
             for task_id, task in self.tasks.items()
         },
         "mutex_groups": list(self.mutex_groups.values()),
-        "implicit_dependencies": self.implicit_dependencies,
+        "additional_dependencies": self.additional_dependencies,
     }
 ```
 
-**4.2 Update from_dict() to Restore Implicit Dependencies**
+**4.2 Update from_dict() to Restore Additional Dependencies**
 
 ```python
 @classmethod
@@ -442,14 +473,14 @@ def from_dict(cls, data: dict) -> "ExecutionGraph":
     """Create an ExecutionGraph from a serialized dictionary."""
     # ... existing validation and resource/task reconstruction ...
 
-    # Restore implicit dependencies
-    implicit_dependencies = data.get("implicit_dependencies", {})
+    # Restore additional resource-based dependencies
+    additional_dependencies = data.get("additional_dependencies", {})
 
     return cls(
         tasks=tasks,
         resources=resources,
         mutex_groups=mutex_groups,
-        implicit_dependencies=implicit_dependencies
+        additional_dependencies=additional_dependencies
     )
 ```
 
@@ -497,58 +528,58 @@ if abs(task_start - potential_end) < 0.002:
 **Test Categories:**
 
 1. **Duration Transform Tests**
-   - `test_transform_micro_offset_unique`: Ensures all transformed durations are unique
-   - `test_transform_preserves_order`: Order relationship maintained after transform
-   - `test_transform_minimal_distortion`: Max distortion is small
+    - `test_transform_micro_offset_unique`: Ensures all transformed durations are unique
+    - `test_transform_preserves_order`: Order relationship maintained after transform
+    - `test_transform_minimal_distortion`: Max distortion is small
 
-2. **Implicit Dependency Detection Tests**
-   - `test_implicit_deps_from_resources`: Detects resource-based ordering
-   - `test_implicit_deps_no_false_positives`: Doesn't create deps from explicit constraints
-   - `test_implicit_deps_multiple_resources`: Works with multiple resource types
-   - `test_implicit_deps_complex`: Complex scenario with both dep types
+2. **Additional Dependency Detection Tests**
+    - `test_additional_deps_from_resources`: Detects resource-based ordering
+    - `test_additional_deps_no_false_positives`: Doesn't create deps from explicit constraints
+    - `test_additional_deps_multiple_resources`: Works with multiple resource types
+    - `test_additional_deps_complex`: Complex scenario with both dep types
 
 3. **get_ready_tasks() Tests**
-   - `test_ready_tasks_respects_implicit_deps`: Won't return tasks with unresolved implicit deps
-   - `test_ready_tasks_allows_parallel_safe`: Returns tasks that CAN run together
-   - `test_ready_tasks_block_on_resource`: Blocks tasks due to implicit resource deps
+    - `test_ready_tasks_respects_additional_deps`: Won't return tasks with unresolved additional deps
+    - `test_ready_tasks_allows_parallel_safe`: Returns tasks that CAN run together
+    - `test_ready_tasks_block_on_resource`: Blocks tasks due to additional resource deps
 
 4. **Serialization Tests**
-   - `test_serialization_includes_implicit_deps`: Implicit deps in JSON
-   - `test_deserialization_restores_implicit_deps`: Implicit deps restored correctly
-   - `test_round_trip_preserves_implicit_deps`: Round-trip maintains all deps
+    - `test_serialization_includes_additional_deps`: Additional deps in JSON
+    - `test_deserialization_restores_additional_deps`: Additional deps restored correctly
+    - `test_round_trip_preserves_additional_deps`: Round-trip maintains all deps
 
 5. **Integration Tests**
-   - `test_end_to_end_resource_scheduling`: Full workflow with resources
-   - `test_no_runtime_resource_tracking_needed`: Can execute without tracking
+    - `test_end_to_end_resource_scheduling`: Full workflow with resources
+    - `test_no_runtime_resource_tracking_needed`: Can execute without tracking
 
 ---
 
 ## Implementation Order
 
 1. **Phase 1**: Duration transform implementation
-   - Add `_transform_durations()` method
-   - Modify `solve()` to use transformed durations
-   - Test transformation logic
+    - Add `_transform_durations()` method
+    - Modify `solve()` to use transformed durations
+    - Test transformation logic
 
-2. **Phase 2**: Implicit dependency extraction
-   - Add `_extract_implicit_dependencies()` method
-   - Extract and analyze OR-Tools solution
-   - Test extraction logic
+2. **Phase 2**: Additional dependency extraction
+    - Add `_extract_resource_based_dependencies()` method
+    - Extract and analyze OR-Tools solution
+    - Test extraction logic
 
 3. **Phase 3**: ExecutionGraph updates
-   - Add `implicit_dependencies` parameter to `__init__()`
-   - Update `get_ready_tasks()` to check implicit deps
-   - Test ready task behavior
+    - Add `additional_dependencies` parameter to `__init__()`
+    - Update `get_ready_tasks()` to check additional deps
+    - Test ready task behavior
 
 4. **Phase 4**: Serialization updates
-   - Update `to_dict()` to include implicit deps
-   - Update `from_dict()` to restore implicit deps
-   - Test serialization round-trip
+    - Update `to_dict()` to include additional deps
+    - Update `from_dict()` to restore additional deps
+    - Test serialization round-trip
 
 5. **Phase 5**: Integration and testing
-   - Write comprehensive test suite
-   - Run all existing tests (no regressions)
-   - Test end-to-end scenarios
+    - Write comprehensive test suite
+    - Run all existing tests (no regressions)
+    - Test end-to-end scenarios
 
 ---
 
@@ -557,30 +588,31 @@ if abs(task_start - potential_end) < 0.002:
 | Risk | Mitigation |
 |------|------------|
 | Duration transform affects schedule quality | Use minimal micro-offsets (0.001) - negligible impact |
-| Implicit deps don't match real execution | Document limitation; this is based on estimates |
-| False positive implicit deps | High tolerance (0.002) to avoid floating point errors |
+| Additional deps don't match real execution | Document limitation; this is based on estimates |
+| False positive additional deps | High tolerance (0.002) to avoid floating point errors |
 | Floating point precision issues | Use small epsilon, check within tolerance |
 | Schedule distortion makes execution worse | Document that this trades some accuracy for stateless execution |
-| Multiple valid schedules produce different implicit deps | OR-Tools is deterministic; we get one valid ordering |
+| Multiple valid schedules produce different additional deps | OR-Tools is deterministic; we get one valid ordering |
 
 ---
 
 ## Known Limitations
 
-1. **Based on Duration Estimates**: Implicit dependencies are derived from estimated durations, not actual execution
+1. **Based on Duration Estimates**: Additional dependencies are derived from estimated durations, not actual execution
 2. **Schedule Distortion**: Small distortion (0.001 * N total) from micro-offsets
-3. **Fixed Ordering**: Implicit dependencies lock in a specific ordering, even if actual execution differs
+3. **Fixed Ordering**: Additional dependencies lock in a specific ordering, even if actual execution differs
 4. **No Runtime Adaptation**: If actual durations vary significantly from estimates, ordering may be suboptimal
 5. **Heuristic**: This is a heuristic approach; doesn't guarantee optimal execution under real conditions
+6. **Stateless but Fixed**: While execution is stateless (no resource tracking), the ordering is fixed at solve time
 
 ## Trade-offs
 
 | Aspect | Before | After | Trade-off |
 |---------|---------|------------|
 | **get_ready_tasks() accuracy** | May return conflicting tasks | Returns only safe tasks | ✅ Improved accuracy |
-| **Runtime state** | Could track resources manually | No tracking needed | ✅ Stateless |
+| **Runtime state** | Must track actual resource usage | No tracking needed - stateless | ✅ Stateless execution |
 | **Schedule accuracy** | N/A (no schedule stored) | Based on estimated durations | ⚠️ Small distortion |
-| **Execution flexibility** | High (no ordering constraints) | Medium (implicit deps lock ordering) | ⚠️ Less flexible |
+| **Execution flexibility** | High (no ordering constraints) | Medium (additional deps lock ordering) | ⚠️ Less flexible |
 | **Complexity** | Simple API | More complex implementation | ⚠️ More complex |
 
 ## Estimated Timeline
@@ -588,7 +620,7 @@ if abs(task_start - potential_end) < 0.002:
 | Phase | Duration | Dependencies |
 |-------|-----------|---------------|
 | Phase 1: Duration Transform | 1 hour | None |
-| Phase 2: Implicit Dependency Extraction | 2 hours | Phase 1 |
+| Phase 2: Additional Dependency Extraction | 2 hours | Phase 1 |
 | Phase 3: ExecutionGraph Updates | 1.5 hours | Phase 2 |
 | Phase 4: Serialization Updates | 1 hour | Phase 3 |
 | Phase 5: Integration & Testing | 2.5 hours | Phase 4 |
@@ -603,14 +635,15 @@ The implementation will be considered complete when:
 
 1. ✅ Duration transform implemented (micro-offset approach)
 2. ✅ All task end times are unique in solved schedule
-3. ✅ Implicit dependencies correctly extracted from solver solution
-4. ✅ get_ready_tasks() respects both explicit and implicit dependencies
-5. ✅ Serialization includes implicit dependencies
-6. ✅ No runtime resource tracking required (stateless execution)
-7. ✅ Comprehensive test suite with 20+ tests
-8. ✅ All existing tests still pass (no regressions)
-9. ✅ Code passes linting and formatting checks
-10. ✅ Documentation updated with resource dependency explanation
+3. ✅ Additional resource-based dependencies correctly created from solver solution
+4. ✅ get_ready_tasks() respects both explicit and additional dependencies
+5. ✅ get_ready_tasks() never returns tasks that exceed resource limits together
+6. ✅ Serialization includes additional dependencies
+7. ✅ No runtime resource tracking required (stateless execution)
+8. ✅ Comprehensive test suite with 20+ tests
+9. ✅ All existing tests still pass (no regressions)
+10. ✅ Code passes linting and formatting checks
+11. ✅ Documentation updated with additional dependency explanation
 
 ---
 

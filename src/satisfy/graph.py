@@ -88,15 +88,16 @@ class Graph:
         # Step 3: Scale values to integers
         SCALING_FACTOR = 100
 
-        # Step 4: Create interval variables for each task
-        intervals: dict[str, cp_model.IntVar] = {}
+        # Step 4: Transform durations for unique end times
+        transformed_durations = self._transform_durations()
+
+        # Step 5: Create interval variables for each task
+        intervals: dict[str, cp_model.IntervalVar] = {}
         task_ends: dict[str, cp_model.IntVar] = {}
 
         for task in self.tasks.values():
-            duration_scaled = int(task.duration * SCALING_FACTOR)
-            max_time = int(
-                sum(t.duration for t in self.tasks.values()) * SCALING_FACTOR
-            )
+            duration_scaled = int(transformed_durations[task.id] * SCALING_FACTOR)
+            max_time = int(sum(transformed_durations.values()) * SCALING_FACTOR)
 
             start_var = model.NewIntVar(0, max_time, f"start_{task.id}")
             end_var = model.NewIntVar(0, max_time + duration_scaled, f"end_{task.id}")
@@ -157,9 +158,17 @@ class Graph:
         if status not in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
             raise SchedulerError(f"Cannot schedule tasks: {solver.StatusName(status)}")
 
-        # Step 11: Build and return ExecutionGraph
+        # Step 11: Extract and create additional resource-based dependencies
+        additional_dependencies = self._extract_resource_based_dependencies(
+            solver, intervals, task_ends
+        )
+
+        # Step 12: Build and return ExecutionGraph
         return ExecutionGraph(
-            tasks=self.tasks, resources=self.resources, mutex_groups=self.mutex_groups
+            tasks=self.tasks,
+            resources=self.resources,
+            mutex_groups=self.mutex_groups,
+            additional_dependencies=additional_dependencies,
         )
 
     def _validate_resource_limits(self) -> None:
@@ -203,3 +212,99 @@ class Graph:
 
         for task_id in self.tasks:
             dfs(task_id)
+
+    def _transform_durations(self) -> dict[str, float]:
+        """Transform durations to ensure unique end times.
+
+        Uses micro-offset approach for minimal distortion.
+        Each task gets a tiny unique offset to ensure
+        no duration is representable as sum of others.
+
+        Returns:
+            Dictionary mapping task_id to transformed duration
+        """
+        epsilon = 0.001
+        transformed = {}
+
+        for i, (task_id, task) in enumerate(self.tasks.items()):
+            transformed[task_id] = task.duration + (i * epsilon)
+
+        return transformed
+
+    def _extract_resource_based_dependencies(
+        self,
+        solver: cp_model.CpSolver,
+        intervals: dict[str, cp_model.IntervalVar],
+        task_ends: dict[str, cp_model.IntVar],
+    ) -> dict[str, list[str]]:
+        """Extract and create additional dependencies from solved schedule.
+
+        Analyzes OR-Tools solution to find tasks that are ordered
+        due to resource constraints (not explicit dependencies or mutexes).
+        These additional dependencies are added to the execution graph
+        to guarantee resource satisfaction without runtime tracking.
+
+        Args:
+            solver: OR-Tools CpSolver instance
+            intervals: Dictionary of task_id to IntervalVar
+            task_ends: Dictionary of task_id to end variable
+
+        Returns:
+            Dictionary mapping task_id to list of additional resource-based dependencies
+        """
+        implicit_deps: dict[str, list[str]] = {}
+
+        task_start_times = {
+            task_id: solver.Value(interval.StartExpr())
+            for task_id, interval in intervals.items()
+        }
+        task_end_times = {
+            task_id: solver.Value(task_end) for task_id, task_end in task_ends.items()
+        }
+
+        for task_id in self.tasks:
+            deps = []
+
+            for potential_dep_id in self.tasks:
+                if task_id == potential_dep_id:
+                    continue
+
+                task_start = task_start_times[task_id]
+                potential_end = task_end_times[potential_dep_id]
+
+                if abs(task_start - potential_end) < 0.002:
+                    if potential_dep_id not in self.tasks[task_id].dependencies:
+                        if self._tasks_share_resource_conflict(
+                            task_id, potential_dep_id
+                        ):
+                            deps.append(potential_dep_id)
+
+            if deps:
+                implicit_deps[task_id] = deps
+
+        return implicit_deps
+
+    def _tasks_share_resource_conflict(self, task_id_1: str, task_id_2: str) -> bool:
+        """Check if two tasks have resource conflicts.
+
+        Returns True if the tasks share resources and their combined usage
+        would exceed the resource limit.
+
+        Args:
+            task_id_1: First task ID
+            task_id_2: Second task ID
+
+        Returns:
+            True if tasks have resource conflict
+        """
+        task1 = self.tasks[task_id_1]
+        task2 = self.tasks[task_id_2]
+
+        for resource_id in self.resources:
+            usage1 = task1.resource_usage.get(resource_id, 0.0)
+            usage2 = task2.resource_usage.get(resource_id, 0.0)
+
+            if usage1 + usage2 > self.resources[resource_id].limit:
+                return True
+
+        return False

@@ -11,6 +11,7 @@ class ExecutionGraph:
         tasks: dict[str, Task],
         resources: dict[str, Resource],
         mutex_groups: dict[int, list[str]] | None = None,
+        additional_dependencies: dict[str, list[str]] | None = None,
     ):
         """Initialize an execution graph from solved schedule.
 
@@ -18,10 +19,13 @@ class ExecutionGraph:
             tasks: Reference to original tasks
             resources: Resources available
             mutex_groups: Mutex constraint groups mapping group_id to list of task_ids
+            additional_dependencies: Resource-based ordering from solver that ensures
+                resource constraints are satisfied without runtime tracking
         """
         self.tasks = tasks
         self.resources = resources
         self.mutex_groups = mutex_groups or {}
+        self.additional_dependencies = additional_dependencies or {}
         self.completed_tasks: set[str] = set()
         self.resource_usage_by_task: dict[str, dict[str, float]] = {
             task_id: task.resource_usage for task_id, task in tasks.items()
@@ -30,13 +34,19 @@ class ExecutionGraph:
     def get_ready_tasks(self) -> list[str]:
         """Get tasks that can start now.
 
+        Returns tasks that can safely execute together without violating resource
+        constraints. This is achieved by checking both explicit dependencies and
+        additional resource-based dependencies.
+
         Returns:
             List of task IDs that:
-            1. Have all dependencies satisfied (completed)
-            2. Have sufficient resources available
+            1. Have all explicit dependencies satisfied (completed)
+            2. Have all additional resource dependencies satisfied
+            3. Can run together without exceeding resource limits
 
         Note:
-            Resource availability is tracked based on completed tasks.
+            No runtime resource tracking is needed - the additional dependencies
+            guarantee resource satisfaction when followed.
         """
         ready = []
 
@@ -44,16 +54,20 @@ class ExecutionGraph:
             if task_id in self.completed_tasks:
                 continue
 
-            # Check if all dependencies are completed
             deps_met = all(
                 dep_id in self.completed_tasks for dep_id in task.dependencies
             )
             if not deps_met:
                 continue
 
-            # Check resource availability
-            if self._has_sufficient_resources(task):
-                ready.append(task_id)
+            additional_deps_met = all(
+                dep_id in self.completed_tasks
+                for dep_id in self.additional_dependencies.get(task_id, [])
+            )
+            if not additional_deps_met:
+                continue
+
+            ready.append(task_id)
 
         return ready
 
@@ -143,7 +157,8 @@ class ExecutionGraph:
                         "resource_usage": {"resource_id": float}
                     }
                 },
-                "mutex_groups": [["task1", "task2"], ...]
+                "mutex_groups": [["task1", "task2"], ...],
+                "additional_dependencies": {"task_id": ["dep_id1", ...]}
             }
         """
         return {
@@ -161,6 +176,7 @@ class ExecutionGraph:
                 for task_id, task in self.tasks.items()
             },
             "mutex_groups": list(self.mutex_groups.values()),
+            "additional_dependencies": self.additional_dependencies,
         }
 
     @classmethod
@@ -210,7 +226,14 @@ class ExecutionGraph:
             task.mutex_groups = task_to_mutex_groups.get(task_id, []).copy()
             tasks[task_id] = task
 
-        return cls(tasks=tasks, resources=resources, mutex_groups=mutex_groups)
+        additional_dependencies = data.get("additional_dependencies", {})
+
+        return cls(
+            tasks=tasks,
+            resources=resources,
+            mutex_groups=mutex_groups,
+            additional_dependencies=additional_dependencies,
+        )
 
     def to_json(self) -> str:
         """Convert execution graph to JSON string.

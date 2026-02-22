@@ -1,6 +1,6 @@
 # Mutex Constraints as Implicit Dependencies
 
-**Status: 📝 Draft**
+**Status: 🚧 In Progress**
 
 ## Overview
 
@@ -130,18 +130,31 @@ for task_id, deps in mutex_deps.items():
 
 ### Potential Issues
 
-**Issue 1: Interaction with Resource Constraints**
+**Issue 1: Interaction with Resource Constraints** ✅ RESOLVED
 
 Tasks may be ordered due to both resource conflicts AND mutex constraints.
 
-**Question:** Should we create separate mutex deps, or combine all sources?
+**Decision:** Merge into single `additional_dependencies` field, track source in `dependency_metadata`
 
-**Options:**
-1. Create separate `resource_dependencies` and `mutex_dependencies` fields
-2. Merge all into single `additional_dependencies` field (current approach)
-3. Track constraint source for debugging
+**Implementation:**
+```python
+# ExecutionGraph stores:
+self.additional_dependencies: dict[str, list[str]]  # Merged deps
+self.dependency_metadata: dict[str, dict[str, str]]  # Source tracking
 
-**Recommendation:** Merge into single `additional_dependencies` for simplicity, but could add metadata.
+# Example:
+additional_dependencies = {
+    "task-2": ["task-1"],  # task-2 waits for task-1
+}
+dependency_metadata = {
+    "task-2": {"task-1": "resource"}  # Due to resource conflict
+}
+```
+
+**Benefits:**
+- Simple dependency checking (no metadata needed for execution)
+- Metadata available for debugging and analysis
+- Clear understanding of constraint sources
 
 **Issue 2: Duplicate Detection**
 
@@ -210,63 +223,126 @@ Could mutex-based dependencies create cycles?
 
 ## Implementation Outline
 
-1. **Phase 1: Mutex Dependency Extraction**
-   - Add `_tasks_are_mutually_exclusive()` helper
-   - Add `_extract_mutex_based_dependencies()` method
-   - Test with simple 2-task mutex groups
+### Phase 1: Mutex Dependency Extraction
+- Add `_tasks_are_mutually_exclusive()` helper method
+- Add `_extract_mutex_based_dependencies()` method
+- Implement metadata tracking for dependency sources
+- Test with simple 2-task mutex groups
+- Verify metadata correctly records `'mutex'` source
 
-2. **Phase 2: Merge Additional Dependencies**
-   - Combine resource and mutex deps in `solve()`
-   - Remove duplicates
-   - Test with combined scenarios
+### Phase 2: Merge Additional Dependencies
+- Combine resource and mutex deps in `solve()`
+- Merge `dependency_metadata` for both sources
+- Remove duplicate dependencies
+- Test with combined scenarios
+- Verify metadata distinguishes `'resource'` vs `'mutex'` sources
 
-3. **Phase 3: Remove Runtime Mutex Logic**
-   - Remove mutex checking from `get_ready_tasks()` (if any)
-   - Update documentation
-   - Test stateless execution
+### Phase 3: Update ExecutionGraph
+- Add `dependency_metadata` field to ExecutionGraph
+- Update serialization to include metadata
+- Update deserialization to restore metadata
+- No changes needed to `get_ready_tasks()` (already respects additional_dependencies)
+- Test round-trip serialization preserves metadata
 
-4. **Phase 4: Integration Testing**
-   - Test complex scenarios with resources + mutexes + dependencies
-   - Verify no regressions
-   - Update examples
+### Phase 4: Update Tests
+- **Update existing mutex tests** to expect stateless behavior (only one task ready)
+- Add tests for 3+ task mutex groups
+- Add tests for combined resource + mutex constraints
+- Add tests for metadata tracking
+- Verify no regressions in existing functionality
+
+### Phase 5: Documentation
+- Update examples to demonstrate stateless execution
+- Document breaking change (old plans need re-solving)
+- Update CHANGELOG.md
+- Add migration notes
 
 ## Success Criteria
 
 1. Mutex constraints encoded as additional dependencies
 2. get_ready_tasks() never returns conflicting mutex tasks
 3. No runtime mutex tracking required
-4. All existing tests pass
-5. No additional schedule distortion
-6. Serialization includes all dependency sources
+4. **Dependency metadata tracks source (`'resource'` | `'mutex'`)**
+5. **Serialization includes dependency metadata**
+6. All existing tests updated and passing
+7. **New tests cover pairwise, 3+ task, and combined scenarios**
+8. No additional schedule distortion
+9. Breaking change documented in CHANGELOG.md
 
 ## Open Questions
 
-1. **Dependency Tracking:**
-   - Should we track which constraint created each dependency?
-   - Useful for debugging, but adds complexity
+**All questions resolved - proceeding with implementation**
 
-2. **Backward Compatibility:**
-   - Existing execution plans without mutex dependencies?
-   - Migration strategy for serialized plans
+## Decisions Made
 
-3. **Performance:**
-   - Additional dependency extraction adds overhead
-   - Acceptable for solve-time cost?
+### 1. Dependency Tracking
 
-## Decision Needed
+**Decision:** Add metadata tracking for dependency sources
 
-**Should we proceed with encoding mutex constraints as implicit dependencies?**
+**Implementation:**
+- Track which constraint created each dependency (`'resource'` | `'mutex'`)
+- Store as additional metadata field alongside dependencies
+- Useful for debugging and understanding constraint sources
+- Not used for execution logic (simple dependency checking remains)
 
-**Pros:**
-- Fully stateless execution achieved
-- Consistent with resource constraint approach
-- Simpler runtime logic
-- Better serialization
+**Data Structure:**
+```python
+# In ExecutionGraph
+self.additional_dependencies: dict[str, list[str]] = {}
+self.dependency_metadata: dict[str, dict[str, str]] = {}
+# Example:
+# dependency_metadata = {
+#     "task-2": {"task-1": "resource"},  # task-2 waits for task-1 due to resource conflict
+#     "task-3": {"task-2": "mutex"},      # task-3 waits for task-2 due to mutex constraint
+# }
+```
 
-**Cons:**
-- Additional complexity in solve()
-- Slightly more compute time
-- Fixed ordering (same trade-off as resources)
-- Another source of additional dependencies
+### 2. Test Expectations
 
-**Recommendation:** ✅ Proceed - benefits outweigh costs, approach proven with resources
+**Decision:** Update existing tests to reflect new behavior
+
+**Changes Required:**
+- `test_mutex_tasks()` in `test_basic_functionality.py`: Expect only ONE task ready initially, not both
+- `test_complex_scenario_with_mutex_and_chain()`: Verify mutex-based ordering prevents both tasks from being ready simultaneously
+- All mutex tests will now verify that `get_ready_tasks()` never returns conflicting tasks
+- This ensures tests validate the stateless execution property
+
+### 3. Test Coverage
+
+**Decision:** Full coverage for all scenarios
+
+**Test Categories:**
+1. **Pairwise mutex groups** (2 tasks)
+   - Basic mutual exclusion
+   - Interaction with explicit dependencies
+   - Interaction with resource constraints
+
+2. **Complex mutex groups** (3+ tasks)
+   - Sequential ordering (a → b → c)
+   - Multiple tasks in same group
+   - OR-Tools ordering captured in dependencies
+
+3. **Combined scenarios**
+   - Tasks with both resource-based and mutex-based dependencies
+   - Complex graphs with multiple constraint types
+   - Edge cases and boundary conditions
+
+4. **Metadata tracking**
+   - Verify dependency sources are correctly recorded
+   - Test serialization includes metadata
+   - Round-trip preserves dependency metadata
+
+### 4. Backward Compatibility
+
+**Decision:** Breaking change - old execution plans require re-solving
+
+**Rationale:**
+- Simpler implementation without migration logic
+- Aligns with project's forward-looking approach
+- Users can re-solve their graphs to get new plans
+- Documentation will clearly state breaking change
+
+**Action Items:**
+- Update `CHANGELOG.md` with breaking change notice
+- Add migration note to documentation
+- Version bump if needed

@@ -12,6 +12,7 @@ Tests cover core features like:
 import pytest
 
 from satisfy import Graph, Resource
+from satisfy.execution_graph import ExecutionGraph
 
 
 def test_basic_dependency_two_tasks():
@@ -125,14 +126,15 @@ def test_mutex_tasks():
     execution_graph = g.solve()
 
     ready = execution_graph.get_ready_tasks()
-    assert ready == ["task-1", "task-2"], (
-        "Both tasks should be ready initially (no dependencies)"
-    )
+    assert len(ready) == 1, "Only one mutex task should be ready initially"
+    assert ready[0] in ["task-1", "task-2"], "Either task-1 or task-2 should be ready"
 
-    execution_graph.mark_complete("task-1")
+    first_task = ready[0]
+    execution_graph.mark_complete(first_task)
 
     ready = execution_graph.get_ready_tasks()
-    assert ready == ["task-2"], "task-2 should be ready after task-1 completes"
+    assert len(ready) == 1, "The other mutex task should be ready after first completes"
+    assert ready[0] != first_task, "Should be the other task"
 
 
 def test_complex_scenario_with_mutex_and_chain():
@@ -165,14 +167,15 @@ def test_complex_scenario_with_mutex_and_chain():
     execution_graph.mark_complete("download")
 
     ready = execution_graph.get_ready_tasks()
-    assert ready == ["process-a", "process-b"], (
-        "Both process tasks should be ready after download completes"
-    )
+    assert len(ready) == 1, "Only one of process-a/process-b should be ready"
+    assert ready[0] in ["process-a", "process-b"], "Either should be ready"
 
-    execution_graph.mark_complete("process-a")
+    first_process = ready[0]
+    execution_graph.mark_complete(first_process)
 
     ready = execution_graph.get_ready_tasks()
-    assert ready == ["process-b"], "process-b should be ready after process-a completes"
+    assert len(ready) == 1, "The other process task should be ready"
+    assert ready[0] != first_process, "Should be the other process task"
 
 
 def test_get_task_info():
@@ -324,3 +327,186 @@ def test_complex_nested_dependencies():
 
     ready = execution_graph.get_ready_tasks()
     assert ready == ["task-5"], "task-5 should be ready after task-4 completes"
+
+
+def test_mutex_three_tasks_sequential():
+    """Test that three mutually exclusive tasks execute sequentially."""
+    g = Graph()
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t2 = g.add_task("task-2", duration=4.0)
+    t3 = g.add_task("task-3", duration=2.0)
+
+    t1.mutually_exclusive_with(t2)
+    t1.mutually_exclusive_with(t3)
+    t2.mutually_exclusive_with(t3)
+
+    execution_graph = g.solve()
+
+    ready = execution_graph.get_ready_tasks()
+    assert len(ready) == 1, "Only one task should be ready initially"
+
+    first_task = ready[0]
+    execution_graph.mark_complete(first_task)
+
+    ready = execution_graph.get_ready_tasks()
+    assert len(ready) == 1, "Only one task should be ready after first completes"
+    assert ready[0] != first_task, "Should be a different task"
+
+    second_task = ready[0]
+    execution_graph.mark_complete(second_task)
+
+    ready = execution_graph.get_ready_tasks()
+    assert len(ready) == 1, "Only one task should be ready after second completes"
+    assert ready[0] != first_task and ready[0] != second_task, (
+        "Should be the remaining task"
+    )
+
+
+def test_mutex_with_explicit_dependencies():
+    """Test mutex constraints work with explicit dependencies."""
+    g = Graph()
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t2 = g.add_task("task-2", duration=4.0)
+    t3 = g.add_task("task-3", duration=2.0)
+
+    t2.depends_on(t1)
+    t3.depends_on(t2)
+
+    t1.mutually_exclusive_with(t2)
+    t2.mutually_exclusive_with(t3)
+
+    execution_graph = g.solve()
+
+    ready = execution_graph.get_ready_tasks()
+    assert ready == ["task-1"], "Only task-1 should be ready initially"
+
+    execution_graph.mark_complete("task-1")
+
+    ready = execution_graph.get_ready_tasks()
+    assert ready == ["task-2"], "Only task-2 should be ready after task-1"
+
+    execution_graph.mark_complete("task-2")
+
+    ready = execution_graph.get_ready_tasks()
+    assert ready == ["task-3"], "Only task-3 should be ready after task-2"
+
+
+def test_multiple_mutex_groups():
+    """Test multiple independent mutex groups."""
+    g = Graph()
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t2 = g.add_task("task-2", duration=4.0)
+    t3 = g.add_task("task-3", duration=2.0)
+    t4 = g.add_task("task-4", duration=5.0)
+
+    t1.mutually_exclusive_with(t2)
+    t3.mutually_exclusive_with(t4)
+
+    execution_graph = g.solve()
+
+    ready = execution_graph.get_ready_tasks()
+    assert len(ready) == 2, "Two tasks should be ready (one from each mutex group)"
+    assert len(set(ready) & {"task-1", "task-2"}) == 1, "One from first mutex group"
+    assert len(set(ready) & {"task-3", "task-4"}) == 1, "One from second mutex group"
+
+
+def test_mutex_and_resource_combined():
+    """Test tasks with both mutex and resource constraints."""
+    g = Graph()
+    cpu = Resource(id="cpu", limit=1.0)
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t1.uses(cpu, 1.0)
+
+    t2 = g.add_task("task-2", duration=4.0)
+    t2.uses(cpu, 1.0)
+
+    t3 = g.add_task("task-3", duration=2.0)
+    t3.uses(cpu, 1.0)
+
+    t1.mutually_exclusive_with(t2)
+    t2.mutually_exclusive_with(t3)
+
+    execution_graph = g.solve()
+
+    ready = execution_graph.get_ready_tasks()
+    assert len(ready) == 1, "Only one task should be ready initially"
+
+
+def test_dependency_metadata_mutex():
+    """Test that dependency metadata records 'mutex' source."""
+    g = Graph()
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t2 = g.add_task("task-2", duration=4.0)
+    t1.mutually_exclusive_with(t2)
+
+    execution_graph = g.solve()
+
+    assert "dependency_metadata" in execution_graph.to_dict()
+    metadata = execution_graph.dependency_metadata
+
+    has_mutex_dep = False
+    for task_id, dep_dict in metadata.items():
+        for dep_id, source in dep_dict.items():
+            if source == "mutex":
+                has_mutex_dep = True
+
+    assert has_mutex_dep, "Should have at least one mutex-based dependency"
+
+
+def test_dependency_metadata_mixed():
+    """Test that dependency metadata distinguishes 'resource' and 'mutex' sources."""
+    g = Graph()
+    cpu = Resource(id="cpu", limit=1.0)
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t1.uses(cpu, 1.0)
+
+    t2 = g.add_task("task-2", duration=4.0)
+    t2.uses(cpu, 1.0)
+
+    t3 = g.add_task("task-3", duration=2.0)
+    t3.uses(cpu, 1.0)
+
+    t1.mutually_exclusive_with(t2)
+    t2.mutually_exclusive_with(t3)
+
+    execution_graph = g.solve()
+
+    metadata = execution_graph.dependency_metadata
+
+    has_resource_dep = False
+    has_mutex_dep = False
+    for task_id, dep_dict in metadata.items():
+        for dep_id, source in dep_dict.items():
+            if source == "resource":
+                has_resource_dep = True
+            elif source == "mutex":
+                has_mutex_dep = True
+
+    assert has_resource_dep, "Should have resource-based dependencies"
+    assert has_mutex_dep, "Should have mutex-based dependencies"
+
+
+def test_serialization_with_dependency_metadata():
+    """Test that serialization preserves dependency metadata."""
+    g = Graph()
+
+    t1 = g.add_task("task-1", duration=3.0)
+    t2 = g.add_task("task-2", duration=4.0)
+    t1.mutually_exclusive_with(t2)
+
+    original = g.solve()
+    original_metadata = original.dependency_metadata
+
+    json_str = original.to_json()
+    restored = ExecutionGraph.from_json(json_str)
+    restored_metadata = restored.dependency_metadata
+
+    assert restored_metadata == original_metadata, (
+        "Dependency metadata should be preserved through serialization"
+    )

@@ -1,6 +1,6 @@
 # Mutex Constraints as Implicit Dependencies
 
-**Status: 🚧 In Progress**
+**Status: ✅ Implemented**
 
 ## Overview
 

@@ -171,38 +171,41 @@ web_frontend.depends_on(api_gateway)
 ```python
 execution_graph = g.solve()
 ready = execution_graph.get_ready_tasks()
-assert set(ready) == {"db-migrate", "db-seed"}, "Only database operations should be ready"
+assert len(ready) == 1, "Only one database operation should be ready"
+assert ready[0] in {"db-migrate", "db-seed"}, "Either db-migrate or db-seed should be ready"
 ```
 
 **Expected behavior:**
-- Both `db-migrate` and `db-seed` are initially ready
-- Due to mutex constraint, they will run sequentially
+- Only one database operation is initially ready (mutex constraint encoded as dependency)
+- The other database operation will become ready after the first completes
 - No other tasks can start until database operations complete
 
 ### Step 7: Execute Database Phase
 
 ```python
-print(f"Initial ready tasks: {execution_graph.get_ready_tasks()}")  # Output: Initial ready tasks: ['db-migrate', 'db-seed']
+print(f"Initial ready tasks: {execution_graph.get_ready_tasks()}")  # Output: Initial ready tasks: ['db-migrate']
 ```
 
 ```python
-execution_graph.mark_complete("db-migrate")
+first_db_task = ready[0]
+execution_graph.mark_complete(first_db_task)
 ready = execution_graph.get_ready_tasks()
-assert ready == ["db-seed"], "Only db-seed should be ready after db-migrate"
+assert len(ready) == 1, "The other database operation should be ready"
+assert ready[0] in {"db-migrate", "db-seed"} and ready[0] != first_db_task, "Should be the other database task"
 ```
 
-**After db-migrate:**
-- `db-seed` is the only ready task
-- Mutex constraint prevents both from running simultaneously
+**After first database operation:**
+- The other database operation is now ready
+- Mutex constraint ensures they run sequentially (encoded as additional dependencies)
 - All other services still wait for both database operations
 
 ```python
-execution_graph.mark_complete("db-seed")
+execution_graph.mark_complete(ready[0])
 ready = execution_graph.get_ready_tasks()
 assert set(ready) == {"auth-service", "config-service", "user-service"}, "Core services should be ready"
 ```
 
-**After db-seed:**
+**After second database operation:**
 - All core services become ready
 - Can deploy in parallel
 - Database is now ready for use

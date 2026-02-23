@@ -12,6 +12,7 @@ class ExecutionGraph:
         resources: dict[str, Resource],
         mutex_groups: dict[int, list[str]] | None = None,
         additional_dependencies: dict[str, list[str]] | None = None,
+        dependency_metadata: dict[str, dict[str, str]] | None = None,
     ):
         """Initialize an execution graph from solved schedule.
 
@@ -19,13 +20,16 @@ class ExecutionGraph:
             tasks: Reference to original tasks
             resources: Resources available
             mutex_groups: Mutex constraint groups mapping group_id to list of task_ids
-            additional_dependencies: Resource-based ordering from solver that ensures
-                resource constraints are satisfied without runtime tracking
+            additional_dependencies: Combined resource-based and mutex-based ordering
+                from solver that ensures constraints are satisfied without runtime tracking
+            dependency_metadata: Maps task_id -> {dep_id: "resource" | "mutex"} for
+                tracking which constraint created each additional dependency
         """
         self.tasks = tasks
         self.resources = resources
         self.mutex_groups = mutex_groups or {}
         self.additional_dependencies = additional_dependencies or {}
+        self.dependency_metadata = dependency_metadata or {}
         self.completed_tasks: set[str] = set()
         self.resource_usage_by_task: dict[str, dict[str, float]] = {
             task_id: task.resource_usage for task_id, task in tasks.items()
@@ -158,7 +162,8 @@ class ExecutionGraph:
                     }
                 },
                 "mutex_groups": [["task1", "task2"], ...],
-                "additional_dependencies": {"task_id": ["dep_id1", ...]}
+                "additional_dependencies": {"task_id": ["dep_id1", ...]},
+                "dependency_metadata": {"task_id": {"dep_id": "resource|mutex"}}
             }
         """
         return {
@@ -177,6 +182,7 @@ class ExecutionGraph:
             },
             "mutex_groups": list(self.mutex_groups.values()),
             "additional_dependencies": self.additional_dependencies,
+            "dependency_metadata": self.dependency_metadata,
         }
 
     @classmethod
@@ -227,12 +233,14 @@ class ExecutionGraph:
             tasks[task_id] = task
 
         additional_dependencies = data.get("additional_dependencies", {})
+        dependency_metadata = data.get("dependency_metadata", {})
 
         return cls(
             tasks=tasks,
             resources=resources,
             mutex_groups=mutex_groups,
             additional_dependencies=additional_dependencies,
+            dependency_metadata=dependency_metadata,
         )
 
     def to_json(self) -> str:

@@ -158,17 +158,37 @@ class Graph:
         if status not in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
             raise SchedulerError(f"Cannot schedule tasks: {solver.StatusName(status)}")
 
-        # Step 11: Extract and create additional resource-based dependencies
-        additional_dependencies = self._extract_resource_based_dependencies(
+        # Step 11: Extract resource-based dependencies
+        resource_deps = self._extract_resource_based_dependencies(
             solver, intervals, task_ends
         )
 
-        # Step 12: Build and return ExecutionGraph
+        # Step 12: Extract mutex-based dependencies
+        mutex_deps = self._extract_mutex_based_dependencies(
+            solver, intervals, task_ends
+        )
+
+        # Step 13: Merge dependencies without duplicates
+        additional_dependencies = {**resource_deps}
+        for task_id, deps in mutex_deps.items():
+            if task_id not in additional_dependencies:
+                additional_dependencies[task_id] = []
+            additional_dependencies[task_id].extend(
+                d for d in deps if d not in additional_dependencies[task_id]
+            )
+
+        # Step 14: Extract dependency metadata
+        dependency_metadata = self._extract_dependency_metadata(
+            resource_deps, mutex_deps
+        )
+
+        # Step 15: Build and return ExecutionGraph
         return ExecutionGraph(
             tasks=self.tasks,
             resources=self.resources,
             mutex_groups=self.mutex_groups,
             additional_dependencies=additional_dependencies,
+            dependency_metadata=dependency_metadata,
         )
 
     def _validate_resource_limits(self) -> None:
@@ -284,6 +304,91 @@ class Graph:
 
         return implicit_deps
 
+    def _extract_mutex_based_dependencies(
+        self,
+        solver: cp_model.CpSolver,
+        intervals: dict[str, cp_model.IntervalVar],
+        task_ends: dict[str, cp_model.IntVar],
+    ) -> dict[str, list[str]]:
+        """Extract mutex-based ordering from solved schedule.
+
+        Analyzes OR-Tools solution to find tasks that are ordered
+        due to mutex constraints. These additional dependencies are
+        added to the execution graph to achieve stateless execution.
+
+        Args:
+            solver: OR-Tools CpSolver instance
+            intervals: Dictionary of task_id to IntervalVar
+            task_ends: Dictionary of task_id to end variable
+
+        Returns:
+            Dictionary mapping task_id to list of additional mutex-based dependencies
+        """
+        implicit_deps: dict[str, list[str]] = {}
+
+        task_start_times = {
+            task_id: solver.Value(interval.StartExpr())
+            for task_id, interval in intervals.items()
+        }
+        task_end_times = {
+            task_id: solver.Value(task_end) for task_id, task_end in task_ends.items()
+        }
+
+        for task_id in self.tasks:
+            deps = []
+
+            for potential_dep_id in self.tasks:
+                if task_id == potential_dep_id:
+                    continue
+
+                if not self._tasks_are_mutually_exclusive(task_id, potential_dep_id):
+                    continue
+
+                task_start = task_start_times[task_id]
+                potential_end = task_end_times[potential_dep_id]
+
+                if abs(task_start - potential_end) < 0.002:
+                    if potential_dep_id not in self.tasks[task_id].dependencies:
+                        deps.append(potential_dep_id)
+
+            if deps:
+                implicit_deps[task_id] = deps
+
+        return implicit_deps
+
+    def _extract_dependency_metadata(
+        self,
+        resource_deps: dict[str, list[str]],
+        mutex_deps: dict[str, list[str]],
+    ) -> dict[str, dict[str, str]]:
+        """Create metadata tracking dependency sources.
+
+        Tracks which constraint type (resource or mutex) created each
+        additional dependency for debugging and analysis purposes.
+
+        Args:
+            resource_deps: Resource-based dependencies from solver
+            mutex_deps: Mutex-based dependencies from solver
+
+        Returns:
+            Dictionary mapping task_id to dict of {dep_id: source}
+        """
+        metadata: dict[str, dict[str, str]] = {}
+
+        for task_id, deps in resource_deps.items():
+            if task_id not in metadata:
+                metadata[task_id] = {}
+            for dep_id in deps:
+                metadata[task_id][dep_id] = "resource"
+
+        for task_id, deps in mutex_deps.items():
+            if task_id not in metadata:
+                metadata[task_id] = {}
+            for dep_id in deps:
+                metadata[task_id][dep_id] = "mutex"
+
+        return metadata
+
     def _tasks_share_resource_conflict(self, task_id_1: str, task_id_2: str) -> bool:
         """Check if two tasks have resource conflicts.
 
@@ -308,3 +413,18 @@ class Graph:
                 return True
 
         return False
+
+    def _tasks_are_mutually_exclusive(self, task_id_1: str, task_id_2: str) -> bool:
+        """Check if two tasks are in the same mutex group.
+
+        Args:
+            task_id_1: First task ID
+            task_id_2: Second task ID
+
+        Returns:
+            True if tasks are mutually exclusive
+        """
+        task1 = self.tasks[task_id_1]
+        task2 = self.tasks[task_id_2]
+
+        return bool(set(task1.mutex_groups) & set(task2.mutex_groups))
